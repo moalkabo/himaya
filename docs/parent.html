@@ -1,0 +1,34 @@
+<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>لوحة ولي الأمر — حماية HIMAYA</title>
+<style>body{font-family:sans-serif;background:#f1f7fa;color:#102a43;margin:0;padding:20px}.card{max-width:640px;margin:auto;background:#fff;border-radius:22px;padding:26px;box-shadow:0 4px 24px #0002}h1{margin:0}.btn{display:inline-block;background:#0d9488;color:#fff;padding:13px 24px;border-radius:14px;border:0;font-weight:bold;cursor:pointer;margin:6px 0}input{width:100%;padding:13px;border-radius:12px;border:1px solid #ccc;font-size:16px;box-sizing:border-box;text-align:center}.code{font-size:30px;font-weight:bold;letter-spacing:3px;text-align:center;background:#eef7f5;padding:16px;border-radius:14px}.ev{border-bottom:1px solid #eee;padding:10px 0}p{line-height:1.9;color:#444}.alert{color:#b42318;font-weight:bold}</style></head>
+<body><div class="card"><h1>🛡️ لوحة ولي الأمر</h1>
+<p>١) أنشئ رمز ربط واحتفظ به سراً. ٢) أدخله في تطبيق HIMAYA على جهاز الطفل. ٣) فعّل إشعارات المتصفح هنا، أو اشترك في نفس القناة بتطبيق ntfy لتصلك التنبيهات فوراً حتى والصفحة مقفولة.</p>
+<button class="btn" onclick="gen()">إنشاء رمز ربط جديد</button>
+<div id="codeBox"></div>
+<p>أو أدخل رمزاً موجوداً لمتابعة جهاز مربوط:</p>
+<input id="code" placeholder="رمز الربط"><button class="btn" onclick="watch()">متابعة الجهاز</button>
+<div id="status"></div><div id="events"></div>
+<p>التنبيهات تصل عبر خدمة ntfy المجانية بقناة سرية مشتقة من الرمز. لا تشارك الرمز مع أحد. انقطاع النبض قد يكون بسبب إغلاق الهاتف أو النت أو البطارية، ولا يثبت حذف التطبيق.</p>
+</div><script>
+let es=null;
+async function topic(code){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode('himaya-v2:'+code.trim().toUpperCase()));
+return 'himaya-'+[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('').slice(0,32)}
+function gen(){const chars='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';let c='';const a=new Uint32Array(12);crypto.getRandomValues(a);
+for(let i=0;i<12;i++)c+=chars[a[i]%chars.length];
+document.getElementById('codeBox').innerHTML='<div class="code">'+c+'</div><p>أدخل هذا الرمز في تطبيق الطفل، واحتفظ به سراً.</p>';
+document.getElementById('code').value=c;watch()}
+async function watch(){const code=document.getElementById('code').value.trim();if(code.length<8){alert('أدخل رمزاً صحيحاً');return}
+localStorage.setItem('himaya_code',code);const t=await topic(code);
+if('Notification' in window)Notification.requestPermission();
+document.getElementById('status').innerHTML='<p>✅ المتابعة شغالة. قناة التنبيه في تطبيق ntfy: <b>'+t+'</b></p>';
+document.getElementById('events').innerHTML='';
+if(es)es.close();es=new EventSource('https://ntfy.sh/'+t+'/sse?since=12h');
+es.onmessage=e=>{try{const m=JSON.parse(e.data);if(m.event!=='message')return;
+const d=new Date(m.time*1000).toLocaleString('ar-EG');
+const div=document.createElement('div');div.className='ev';
+div.innerHTML='<b class="'+(m.priority>=5?'alert':'')+'">'+(m.title||'HIMAYA')+'</b><br>'+(m.message||'').replace(/\n/g,'<br>')+'<br><small>'+d+'</small>';
+document.getElementById('events').prepend(div);
+if(m.priority>=4&&Notification.permission==='granted')new Notification(m.title||'HIMAYA',{body:m.message||''});
+}catch(_){}}}
+const saved=localStorage.getItem('himaya_code');if(saved){document.getElementById('code').value=saved;watch()}
+</script></body></html>

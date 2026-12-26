@@ -1,218 +1,150 @@
 package com.himaya.parental
-
-import android.Manifest
-import android.app.Activity
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
+import android.app.*
+import android.app.admin.DeviceAdminReceiver
+import android.app.job.*
+import android.content.*
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
-import android.os.Build
-import android.os.Bundle
+import android.os.*
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.widget.*
-import android.graphics.Color
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
+object Config {
+    const val DNS_HOST = "family.cloudflare-dns.com"
+    const val VERSION = "2.0"
+    const val PREFS = "himaya_prefs"
+    fun topic(code: String): String {
+        val h = MessageDigest.getInstance("SHA-256").digest(("himaya-v2:" + code.trim().uppercase()).toByteArray())
+        return "himaya-" + h.joinToString("") { "%02x".format(it) }.substring(0, 32)
+    }
+    fun protected(ctx: Context): Boolean {
+        val mode = Settings.Global.getString(ctx.contentResolver, "private_dns_mode") ?: ""
+        val host = Settings.Global.getString(ctx.contentResolver, "private_dns_specifier") ?: ""
+        return mode == "hostname" && host == DNS_HOST
+    }
+    fun send(ctx: Context, kind: String, title: String, msg: String, priority: Int = 3): Boolean {
+        val topic = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("topic", null) ?: return false
+        return try {
+            val body = JSONObject().put("topic", topic).put("title", title).put("message", msg)
+                .put("priority", priority).put("tags", org.json.JSONArray().put(kind)).toString()
+            val c = URL("https://ntfy.sh").openConnection() as HttpURLConnection
+            c.requestMethod = "POST"; c.doOutput = true; c.connectTimeout = 12000; c.readTimeout = 12000
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            c.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            val ok = c.responseCode in 200..299; c.disconnect(); ok
+        } catch (_: Exception) { false }
+    }
+    fun heartbeat(ctx: Context): Boolean {
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.getString("topic", null) == null) return false
+        val now = protected(ctx); val was = prefs.getBoolean("was_protected", false)
+        val name = Build.MANUFACTURER + " " + Build.MODEL
+        var ok = send(ctx, "heartbeat", "HIMAYA: نبض الجهاز",
+            "الجهاز: $name\nالحماية: ${if (now) "شغالة" else "متوقفة"}\nالإصدار: $VERSION", if (now) 2 else 4)
+        if (was && !now) ok = send(ctx, "alert", "تنبيه HIMAYA: توقفت الحماية",
+            "تم رصد توقف إعداد DNS العائلي على جهاز $name. راجع الجهاز فوراً.", 5) && ok
+        prefs.edit().putBoolean("was_protected", now).apply()
+        return ok
+    }
+    fun schedule(ctx: Context) {
+        val js = ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+        js.schedule(JobInfo.Builder(77, ComponentName(ctx, HeartbeatService::class.java))
+            .setPeriodic(TimeUnit.MINUTES.toMillis(15)).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+            .setPersisted(true).build())
+    }
+}
+class HeartbeatService : JobService() {
+    override fun onStartJob(p: JobParameters?): Boolean { Thread { Config.heartbeat(this); jobFinished(p, false) }.start(); return true }
+    override fun onStopJob(p: JobParameters?) = true
+}
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(ctx: Context, i: Intent) { Config.schedule(ctx) }
+}
+class HimayaAdminReceiver : DeviceAdminReceiver() {
+    override fun onDisabled(ctx: Context, i: Intent) {
+        Thread { Config.send(ctx, "alert", "تنبيه HIMAYA: أُلغيت إدارة الجهاز",
+            "تم إلغاء صلاحية إدارة HIMAYA على ${Build.MANUFACTURER} ${Build.MODEL}، وقد يُحذف التطبيق.", 5) }.start()
+    }
+}
 class MainActivity : Activity() {
-    private val navy = Color.rgb(16, 42, 67)
-    private val teal = Color.rgb(22, 160, 133)
-    private val pale = Color.rgb(241, 247, 250)
-    private lateinit var statusText: TextView
-    private lateinit var dnsText: TextView
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        createNotificationChannel()
-        requestNotificationPermissionIfNeeded()
-        renderHome()
+    private val navy = Color.rgb(16,42,67); private val teal = Color.rgb(13,148,136); private val bg = Color.rgb(241,247,250)
+    private lateinit var status: TextView; private lateinit var linkStatus: TextView
+    private lateinit var codeInput: EditText; private lateinit var updateStatus: TextView
+    override fun onCreate(s: Bundle?) { super.onCreate(s); Config.schedule(this); render(); checkUpdate(false) }
+    override fun onResume() { super.onResume(); if (::status.isInitialized) refresh() }
+    private fun render() {
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(dp(18),dp(18),dp(18),dp(24)); setBackgroundColor(bg) }
+        val hero = card(navy); hero.addView(label("حماية | HIMAYA",26,Color.WHITE,true))
+        hero.addView(label("حماية الأطفال والبنات على النت — بدون VPN",14,Color.rgb(222,235,244),false)); page.addView(hero,params())
+        val prot = card(Color.WHITE); prot.addView(label("حالة الحماية",18,navy,true))
+        status = label("",15,Color.DKGRAY,true); prot.addView(status)
+        prot.addView(label("الحظر بإعداد Private DNS العائلي بموافقة ولي الأمر.",12,Color.DKGRAY,false))
+        prot.addView(btn("فتح إعدادات Private DNS") { openDns() })
+        prot.addView(btn("نسخ عنوان DNS العائلي") { copyDns() }); page.addView(prot,params())
+        val link = card(Color.WHITE); link.addView(label("ربط الجهاز بولي الأمر",18,navy,true))
+        link.addView(label("ولي الأمر ينشئ رمز الربط من لوحة المتابعة ويُدخل هنا مرة واحدة. بعدها تصل نبضات الحالة وتنبيه فوري عند توقف الحماية.",12,Color.DKGRAY,false))
+        codeInput = EditText(this).apply { hint = "رمز الربط"; textSize = 16f; gravity = Gravity.CENTER; setSingleLine(true) }
+        link.addView(codeInput, LinearLayout.LayoutParams(-1,dp(52)))
+        link.addView(btn("ربط الجهاز وإرسال نبض اختبار") { pair() })
+        link.addView(btn("فتح لوحة ولي الأمر") { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://moalkabo.github.io/himaya/parent.html"))) })
+        linkStatus = label("",12,Color.DKGRAY,false); link.addView(linkStatus); page.addView(link,params())
+        val upd = card(Color.WHITE); upd.addView(label("التحديث — الإصدار ${Config.VERSION}",18,navy,true))
+        updateStatus = label("",12,Color.DKGRAY,false); upd.addView(updateStatus)
+        upd.addView(btn("فحص التحديث الآن") { checkUpdate(true) }); page.addView(upd,params())
+        page.addView(label("حدود مهمة: DNS يحظر النطاقات المصنفة فقط ولا يفحص كل صورة داخل التطبيقات. التنبيه يحتاج إنترنت، ولا يمكن إرساله بعد حذف التطبيق نهائياً أو إغلاق الهاتف. انقطاع النبض لا يثبت الحذف. صنع بواسطة محمد جمعة — صدقة جارية.",12,Color.rgb(120,75,20),false)
+            .apply { setPadding(dp(14),dp(12),dp(14),dp(12)); background = rounded(Color.rgb(255,245,225),14) })
+        setContentView(ScrollView(this).apply { addView(page) }); refresh()
     }
-
-    private fun renderHome() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(pale)
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            setPadding(dp(20), dp(18), dp(20), dp(20))
-        }
-
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(navy, 22)
-            setPadding(dp(20), dp(22), dp(20), dp(22))
-        }
-        header.addView(text("حماية | HIMAYA", 25, Color.WHITE, true))
-        header.addView(text("مساحة أكثر أماناً للأطفال على الإنترنت", 14, Color.rgb(218,230,240), false).apply {
-            setPadding(0, dp(7), 0, 0)
-        })
-        root.addView(header, matchWrap())
-
-        val statusCard = card()
-        statusCard.addView(text("حالة الحماية", 17, navy, true))
-        statusText = text("", 15, Color.DKGRAY, true).apply { setPadding(0, dp(12), 0, dp(4)) }
-        statusCard.addView(statusText)
-        dnsText = text("", 13, Color.DKGRAY, false)
-        statusCard.addView(dnsText)
-        root.addView(statusCard, paramsTop())
-
-        val setupCard = card()
-        setupCard.addView(text("إعداد الحظر بدون VPN أو Proxy", 17, navy, true))
-        setupCard.addView(text(
-            "يستخدم هذا الإصدار إعداد Private DNS في Android. يلزم تفعيل اسم مزوّد DNS يدوياً من إعدادات الهاتف؛ التطبيق لا يغيّر إعداد DNS المحمي بصمت.",
-            13, Color.DKGRAY, false
-        ).apply { setPadding(0, dp(10), 0, dp(12)) })
-        setupCard.addView(actionButton("نسخ عنوان DNS العائلي") { copyDns() })
-        setupCard.addView(actionButton("فتح إعدادات Private DNS") { openPrivateDnsSettings() })
-        setupCard.addView(actionButton("إرشادات التفعيل") { showSetupGuide() })
-        root.addView(setupCard, paramsTop())
-
-        val parentCard = card()
-        parentCard.addView(text("تنبيهات ولي الأمر", 17, navy, true))
-        parentCard.addView(text(
-            "هذا الإصدار الأولي يعرض إشعارات محلية فقط. لإرسال SMS أو اتصال إلى ولي الأمر، يلزم ربط خادم موثّق وخدمة رسائل/اتصالات خارجية، مع موافقة ولي الأمر وإعداد رقم الاستقبال.",
-            13, Color.DKGRAY, false
-        ).apply { setPadding(0, dp(10), 0, dp(12)) })
-        parentCard.addView(actionButton("إرسال إشعار تجريبي على هذا الهاتف") {
-            showLocalNotification("HIMAYA", "تم تشغيل اختبار التنبيهات.")
-            Toast.makeText(this, "تم إرسال الإشعار التجريبي محلياً", Toast.LENGTH_SHORT).show()
-        })
-        root.addView(parentCard, paramsTop())
-
-        val limitations = text(
-            "مهم: Private DNS يحظر النطاقات المصنّفة لدى مزوّد الخدمة، لكنه لا يفحص كل صورة أو فيديو داخل التطبيقات. كما أن التطبيق العادي لا يستطيع منع حذفه أو اكتشاف حذفه بعد وقوعه. لهذه الوظائف يلزم تسجيل الجهاز مسبقاً كجهاز مُدار (Device Owner) أو استخدام أدوات الرقابة الأبوية الرسمية.",
-            12, Color.rgb(120, 75, 20), false
-        ).apply {
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = rounded(Color.rgb(255, 245, 225), 14)
-        }
-        root.addView(limitations, paramsTop())
-
-        val scroll = ScrollView(this).apply { addView(root) }
-        setContentView(scroll)
-        updateStatus()
+    private fun refresh() {
+        val ok = Config.protected(this)
+        status.text = if (ok) "● الحماية شغالة (DNS العائلي مفعّل)" else "● الحماية غير مؤكدة — فعّل Private DNS"
+        status.setTextColor(if (ok) teal else Color.rgb(180,90,30))
+        linkStatus.text = if (getSharedPreferences(Config.PREFS,MODE_PRIVATE).getString("topic",null) != null)
+            "حالة الربط: مربوط — نبض كل 15 دقيقة" else "حالة الربط: غير مربوط بعد"
     }
-
-    private fun updateStatus() {
-        val resolver = contentResolver
-        val mode = try { Settings.Global.getString(resolver, "private_dns_mode") } catch (_: Exception) { null }
-        val specifier = try { Settings.Global.getString(resolver, "private_dns_specifier") } catch (_: Exception) { null }
-        val network = isOnline()
-        val enabled = mode == "hostname" && specifier == DNS_HOST
-        statusText.text = if (enabled) "● تم رصد إعداد DNS العائلي" else "● لم يتم تأكيد إعداد DNS العائلي"
-        statusText.setTextColor(if (enabled) teal else Color.rgb(180, 90, 30))
-        dnsText.text = "الشبكة: ${if (network) "متصل" else "غير متصل"}\\nإعداد Private DNS: ${mode ?: "غير معروف"}\\nاسم المزوّد: ${specifier ?: "غير محدد"}"
+    private fun pair() {
+        val code = codeInput.text.toString().trim().uppercase()
+        if (code.length < 8) { toast("أدخل رمز ربط صحيح من لوحة ولي الأمر"); return }
+        getSharedPreferences(Config.PREFS,MODE_PRIVATE).edit().putString("topic", Config.topic(code)).apply()
+        linkStatus.text = "جارٍ إرسال نبض الاختبار..."
+        Thread { val ok = Config.heartbeat(this); runOnUiThread {
+            linkStatus.text = if (ok) "تم الربط، وصل نبض الاختبار لولي الأمر" else "اتحفظ الربط، بس النبض ما وصلش — اتأكد من النت"
+            refresh() } }.start()
     }
-
-    private fun isOnline(): Boolean {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val active = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(active) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    private fun checkUpdate(manual: Boolean) {
+        Thread { try {
+            val j = JSONObject(URL("https://moalkabo.github.io/himaya/version.json").openStream().bufferedReader().readText())
+            val v = j.getString("version"); val url = j.getString("url")
+            runOnUiThread { if (v != Config.VERSION) { updateStatus.text = "يوجد تحديث $v، جارٍ فتح التنزيل"
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                else updateStatus.text = "أنت على أحدث إصدار ${Config.VERSION}" }
+        } catch (e: Exception) { runOnUiThread { if (manual) updateStatus.text = "تعذر فحص التحديث" } } }.start()
     }
-
-    private fun copyDns() {
-        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("HIMAYA Family DNS", DNS_HOST))
-        Toast.makeText(this, "تم نسخ عنوان DNS. الصقه في إعدادات Private DNS.", Toast.LENGTH_LONG).show()
-    }
-
-    private fun openPrivateDnsSettings() {
-        try {
-            startActivity(Intent("android.settings.PRIVATE_DNS_SETTINGS"))
-        } catch (_: Exception) {
-            startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS))
-        }
-    }
-
-    private fun showSetupGuide() {
-        android.app.AlertDialog.Builder(this)
-            .setTitle("تفعيل الحماية")
-            .setMessage(
-                "1) اضغط نسخ عنوان DNS العائلي.\\n" +
-                "2) افتح إعدادات Private DNS.\\n" +
-                "3) اختر اسم مضيف مزوّد DNS الخاص.\\n" +
-                "4) الصق: $DNS_HOST\\n" +
-                "5) احفظ الإعداد.\\n" +
-                "6) ارجع إلى HIMAYA واضغط تحديث التطبيق بإعادة فتحه للتحقق.\\n\\n" +
-                "قد تختلف أسماء القوائم حسب الشركة وإصدار Android. إذا لم يتصل الهاتف بالإنترنت، أعد Private DNS إلى تلقائي."
-            )
-            .setPositiveButton("حسناً", null)
-            .show()
-    }
-
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= 26) {
-            val channel = NotificationChannel(CHANNEL_ID, "تنبيهات HIMAYA", NotificationManager.IMPORTANCE_DEFAULT)
-            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(channel)
-        }
-    }
-
-    private fun requestNotificationPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 20)
-        }
-    }
-
-    private fun showLocalNotification(title: String, body: String) {
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val builder = if (Build.VERSION.SDK_INT >= 26)
-            android.app.Notification.Builder(this, CHANNEL_ID)
-        else android.app.Notification.Builder(this)
-        val notification = builder
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
-            .setContentTitle(title)
-            .setContentText(body)
-            .setAutoCancel(true)
-            .build()
-        manager.notify(1001, notification)
-    }
-
-    private fun card(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(dp(16), dp(16), dp(16), dp(16))
-        background = rounded(Color.WHITE, 18)
-        elevation = dp(2).toFloat()
-    }
-
-    private fun actionButton(label: String, action: () -> Unit): Button =
-        Button(this).apply {
-            text = label
-            isAllCaps = false
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            background = rounded(teal, 14)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            setOnClickListener { action() }
-            layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(8) }
-        }
-
-    private fun text(value: String, size: Int, color: Int, bold: Boolean): TextView =
-        TextView(this).apply {
-            text = value
-            textSize = size.toFloat()
-            setTextColor(color)
-            typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-            gravity = Gravity.RIGHT
-            textDirection = View.TEXT_DIRECTION_RTL
-            setLineSpacing(dp(3).toFloat(), 1f)
-        }
-
-    private fun rounded(color: Int, radius: Int): GradientDrawable =
-        GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
-
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
-    private fun matchWrap() = LinearLayout.LayoutParams(-1, -2)
-    private fun paramsTop() = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) }
-
-    companion object {
-        private const val DNS_HOST = "family.cloudflare-dns.com"
-        private const val CHANNEL_ID = "himaya_alerts"
-    }
+    private fun openDns() { try { startActivity(Intent("android.settings.PRIVATE_DNS_SETTINGS")) }
+        catch (_: Exception) { startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) } }
+    private fun copyDns() { val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("HIMAYA DNS", Config.DNS_HOST)); toast("تم نسخ ${Config.DNS_HOST}") }
+    private fun card(c: Int) = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
+        setPadding(dp(16),dp(16),dp(16),dp(16)); background = rounded(c,18); elevation = dp(2).toFloat() }
+    private fun label(s: String, size: Int, color: Int, bold: Boolean) = TextView(this).apply {
+        text = s; textSize = size.toFloat(); setTextColor(color)
+        typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        gravity = Gravity.RIGHT; textDirection = View.TEXT_DIRECTION_RTL; setPadding(0,dp(5),0,dp(5)) }
+    private fun btn(s: String, a: () -> Unit) = Button(this).apply { text = s; isAllCaps = false; textSize = 14f
+        setTextColor(Color.WHITE); background = rounded(teal,12); setOnClickListener { a() }
+        layoutParams = LinearLayout.LayoutParams(-1,dp(48)).apply { topMargin = dp(7) } }
+    private fun rounded(c: Int, r: Int) = GradientDrawable().apply { setColor(c); cornerRadius = dp(r).toFloat() }
+    private fun params() = LinearLayout.LayoutParams(-1,-2).apply { bottomMargin = dp(13) }
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
 }
